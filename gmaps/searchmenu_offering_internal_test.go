@@ -7,11 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const (
-	thienQuangDataID = "0x31752f003c26ca2f:0x2b5d4dd7be7fd31f"
-	thienQuangCid    = "3124739305474347807"
-)
-
 func loadFixture(t *testing.T, name string) []byte {
 	t.Helper()
 
@@ -21,12 +16,11 @@ func loadFixture(t *testing.T, name string) []byte {
 	return raw
 }
 
-// search_menu_thienquang.html is a Google Search page (December 2026) before
-// "See full menu" is clicked: only the menu highlights are rendered.
+// search_menu_thienquang.html holds the menu highlights of a Google Search
+// page (December 2026) before "See full menu" is clicked, trimmed to the
+// highlight elements (no scripts: full pages embed Google's frontend keys).
 func TestParseSearchMenuHighlightsOnly(t *testing.T) {
 	raw := loadFixture(t, "search_menu_thienquang.html")
-
-	require.True(t, pageMatchesPlace(string(raw), thienQuangDataID, thienQuangCid))
 
 	menu := parseSearchMenu(searchMenuDoc(t, raw))
 
