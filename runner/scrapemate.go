@@ -47,14 +47,7 @@ func ScrapemateOptions(cfg *Config) []func(*scrapemateapp.Config) error {
 	}
 
 	if !cfg.FastMode {
-		if cfg.Debug {
-			opts = append(opts, scrapemateapp.WithJS(
-				scrapemateapp.Headfull(),
-				scrapemateapp.DisableImages(),
-			))
-		} else {
-			opts = append(opts, scrapemateapp.WithJS(scrapemateapp.DisableImages()))
-		}
+		opts = append(opts, scrapemateapp.WithJS(jsOptions(cfg)...))
 	} else {
 		opts = append(opts, scrapemateapp.WithStealth("firefox"))
 	}
@@ -66,6 +59,33 @@ func ScrapemateOptions(cfg *Config) []func(*scrapemateapp.Config) error {
 			scrapemateapp.WithPageReuseLimit(2),
 			scrapemateapp.WithBrowserReuseLimit(200),
 		)
+	}
+
+	return opts
+}
+
+// jsOptions returns the browser options of cfg. Images stay disabled for
+// speed, except in a hardened browser where blocked images are one more
+// automation signal.
+func jsOptions(cfg *Config) []func(*scrapemateapp.JSOptions) {
+	var opts []func(*scrapemateapp.JSOptions)
+
+	if cfg.Debug {
+		opts = append(opts, scrapemateapp.Headfull())
+	}
+
+	if !cfg.HardenedBrowser {
+		return append(opts, scrapemateapp.DisableImages())
+	}
+
+	opts = append(opts, scrapemateapp.HardenedBrowser())
+
+	if cfg.BrowserChannel != "" {
+		opts = append(opts, scrapemateapp.WithBrowserChannel(cfg.BrowserChannel))
+	}
+
+	if cfg.BrowserLocale != "" {
+		opts = append(opts, scrapemateapp.WithLocale(cfg.BrowserLocale))
 	}
 
 	return opts

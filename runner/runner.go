@@ -81,12 +81,18 @@ type Config struct {
 	Radius                   float64
 	Addr                     string
 	DisablePageReuse         bool
-	ExtraReviews             bool
-	Menu                     bool
-	LeadsDBAPIKey            string
-	BrowserPoolSize          int
-	MaxPagesPerBrowser       int
-	Resume                   bool
+	// HardenedBrowser launches the browser without automation-revealing
+	// flags; BrowserChannel ("chrome", "chromium") and BrowserLocale
+	// ("vi-VN") tune it further. Used by menu-scraper for Google Search.
+	HardenedBrowser    bool
+	BrowserChannel     string
+	BrowserLocale      string
+	ExtraReviews       bool
+	Menu               bool
+	LeadsDBAPIKey      string
+	BrowserPoolSize    int
+	MaxPagesPerBrowser int
+	Resume             bool
 
 	// Grid scraping — divide a bounding box into cells to bypass the ~120
 	// results-per-search limit imposed by Google Maps.

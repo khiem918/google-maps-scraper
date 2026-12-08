@@ -58,6 +58,10 @@ type MenuItem struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Price       string `json:"price,omitempty"`
+	// Tags are dietary labels such as "Đồ ăn chay" (Google Search menu).
+	Tags []string `json:"tags,omitempty"`
+	// Image is the dish photo URL, when Google Search provides one.
+	Image string `json:"image,omitempty"`
 }
 
 type MenuSection struct {
@@ -70,6 +74,7 @@ type MenuSection struct {
 type PopularDish struct {
 	Name     string `json:"name"`
 	Label    string `json:"label,omitempty"`
+	Price    string `json:"price,omitempty"`
 	Image    string `json:"image,omitempty"`
 	EntityID string `json:"entity_id,omitempty"`
 }

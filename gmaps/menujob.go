@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"uuid"
@@ -35,6 +36,14 @@ var errMenuSearchBlocked = errors.New("google search blocked the menu request")
 // had already tripped.
 var errMenuDisabled = errors.New("menu extraction disabled")
 
+// asyncButtonSelector matches the knowledge-panel async buttons ("Menu",
+// "See full menu"…), in the order menuButtonsJS lists them.
+const asyncButtonSelector = `[role=button][data-async-ons]`
+
+// menuPhotoSelector matches the menu photos, the first of which
+// menuPhotoClickJS clicks.
+const menuPhotoSelector = `a[role=listitem] img`
+
 // menuButtonsJS returns the texts of the knowledge-panel async buttons.
 const menuButtonsJS = `() => [...document.querySelectorAll('[role=button][data-async-ons]')].map(b => b.innerText || '')`
 
@@ -51,7 +60,11 @@ const menuButtonClickJS = `(idx) => {
 const searchResultsReadyJS = `() => !!document.querySelector('[data-feature-id],[role=button][data-async-ons]')`
 
 // menuPanelReadyJS reports whether any part of the menu panel has rendered.
-const menuPanelReadyJS = `() => !!document.querySelector('[data-menu-item-id],[role=listitem][data-cid],a[role=listitem] img')`
+const menuPanelReadyJS = `() => !!document.querySelector('[data-offering-index],[data-menu-item-id],[role=listitem][data-cid],a[role=listitem] img')`
+
+// fullMenuReadyJS reports whether the full menu (items with
+// data-menu-item-id, in the panel "See full menu" opens) has rendered.
+const fullMenuReadyJS = `() => !!document.querySelector('[data-menu-item-id]')`
 
 // menuPhotoClickJS opens the first menu photo, which navigates to its source page.
 const menuPhotoClickJS = `() => {
@@ -109,6 +122,17 @@ type MenuJob struct {
 	ExitMonitor             exiter.Exiter
 	WriterManagedCompletion bool
 	OnOutcome               func(*Entry, MenuOutcome)
+	// Cookies seeds the browser with a real Google session and saves it back.
+	Cookies *SearchCookies
+	// Pacer spaces searches out across workers.
+	Pacer *SearchPacer
+	// HumanSearch types the query on the Google home page instead of opening
+	// the results URL directly.
+	HumanSearch bool
+	// DwellMin and DwellMax bound the time spent "reading" the results (with
+	// scrolling) before clicking, when HumanSearch is set.
+	DwellMin time.Duration
+	DwellMax time.Duration
 }
 
 // NewMenuJob creates a job that searches Google for the entry and reads its
@@ -174,6 +198,37 @@ func WithMenuJobWriterManagedCompletion() MenuJobOptions {
 func WithMenuJobOutcome(fn func(*Entry, MenuOutcome)) MenuJobOptions {
 	return func(j *MenuJob) {
 		j.OnOutcome = fn
+	}
+}
+
+// WithMenuJobCookies shares a Google cookie store (see SearchCookies).
+func WithMenuJobCookies(c *SearchCookies) MenuJobOptions {
+	return func(j *MenuJob) {
+		j.Cookies = c
+	}
+}
+
+// WithMenuJobPacer shares a pacer that spaces searches out.
+func WithMenuJobPacer(p *SearchPacer) MenuJobOptions {
+	return func(j *MenuJob) {
+		j.Pacer = p
+	}
+}
+
+// WithMenuJobHumanSearch types the query on the Google home page instead of
+// opening the results URL directly.
+func WithMenuJobHumanSearch() MenuJobOptions {
+	return func(j *MenuJob) {
+		j.HumanSearch = true
+	}
+}
+
+// WithMenuJobDwell makes a human-like search "read" the results for a random
+// time in [lo, hi] before opening the menu.
+func WithMenuJobDwell(lo, hi time.Duration) MenuJobOptions {
+	return func(j *MenuJob) {
+		j.DwellMin = lo
+		j.DwellMax = hi
 	}
 }
 
@@ -306,28 +361,47 @@ func (j *MenuJob) BrowserActions(ctx context.Context, page scrapemate.BrowserPag
 		return resp
 	}
 
+	// Space searches out; the breaker may trip while waiting.
+	if err := j.Pacer.Wait(ctx); err != nil {
+		resp.Error = err
+
+		return resp
+	}
+
+	if !j.Breaker.Allow() {
+		resp.Error = errMenuDisabled
+
+		return resp
+	}
+
 	logger := scrapemate.GetLoggerFromContext(ctx)
 
 	restoreUA := overrideSearchUserAgent(page, j.URLParams[languageQueryParam])
 	defer restoreUA()
 
-	before := page.URL()
+	pwPage, _ := page.Unwrap().(playwright.Page)
+	if pwPage != nil && j.Cookies != nil {
+		if err := j.Cookies.Apply(pwPage.Context()); err != nil {
+			logger.Warn("menu: could not apply cookies", "error", err)
+		}
 
-	pageResponse, err := page.Goto(j.GetFullURL(), scrapemate.WaitUntilDOMContentLoaded)
+		// Keep what Google set (consent, session, rate-limit state) for later
+		// searches and runs, whatever the outcome of this one.
+		defer func() {
+			if err := j.Cookies.Update(pwPage.Context()); err != nil {
+				logger.Warn("menu: could not save cookies", "error", err)
+			}
+		}()
+	}
 
-	switch {
-	case err == nil:
-		resp.StatusCode = pageResponse.StatusCode
-		resp.Headers = pageResponse.Headers
-	case isSearchNavigation(before, page.URL(), j.URLParams["q"]):
-		// The adapter reads the navigation response body after loading, which
-		// fails when Google Search replaces that response right away. The page
-		// itself is loaded and is read below with page.Content().
-		resp.StatusCode = http.StatusOK
-	default:
-		resp.Error = err
+	// Simulated user: trusted mouse events, irregular typing, reading pauses.
+	var human *humanActor
+	if j.HumanSearch {
+		human = newHumanActor(pwPage)
+	}
 
-		return resp
+	if errResp, ok := j.openSearchPage(ctx, page, human, &resp); !ok {
+		return errResp
 	}
 
 	clickRejectCookiesIfRequired(page)
@@ -346,9 +420,18 @@ func (j *MenuJob) BrowserActions(ctx context.Context, page scrapemate.BrowserPag
 		return resp
 	}
 
-	clicked := clickMenuButton(page)
-	if clicked {
+	if human != nil {
+		human.dwell(ctx, j.DwellMin, j.DwellMax)
+	}
+
+	// The panel shows only "menu highlights" until "See full menu" is clicked.
+	// That button is on the overview tab or appears once the "Menu" tab opens.
+	clicked := expandFullMenu(ctx, page, human)
+	if !clicked && clickAsyncButton(ctx, page, human, isMenuButtonLabel) {
+		clicked = true
+
 		waitForEval(ctx, page, menuPanelReadyJS, menuPanelTimeout)
+		expandFullMenu(ctx, page, human)
 	}
 
 	body, err := page.Content()
@@ -367,7 +450,7 @@ func (j *MenuJob) BrowserActions(ctx context.Context, page scrapemate.BrowserPag
 	}
 
 	if clicked && strings.Contains(body, `role="listitem"`) {
-		if source := menuPhotosSource(ctx, page); source != "" {
+		if source := menuPhotosSource(ctx, page, human); source != "" {
 			resp.Meta[menuPhotosSourceMetaKey] = source
 		}
 	}
@@ -375,8 +458,171 @@ func (j *MenuJob) BrowserActions(ctx context.Context, page scrapemate.BrowserPag
 	return resp
 }
 
-// clickMenuButton clicks the knowledge-panel button that opens the menu panel.
-func clickMenuButton(page scrapemate.BrowserPage) bool {
+// openSearchPage loads the search results of the job, typing the query on
+// the Google home page when HumanSearch is set (falling back to opening the
+// results URL directly). It returns false with the response to return when
+// the page could not be loaded.
+func (j *MenuJob) openSearchPage(ctx context.Context, page scrapemate.BrowserPage, human *humanActor, resp *scrapemate.Response) (scrapemate.Response, bool) {
+	logger := scrapemate.GetLoggerFromContext(ctx)
+
+	if human != nil {
+		err := typeSearch(ctx, page, human, j.URLParams["q"], j.URLParams[languageQueryParam])
+		if err == nil {
+			resp.StatusCode = http.StatusOK
+
+			return scrapemate.Response{}, true
+		}
+
+		if isSearchBlocked(human.page.URL(), "") {
+			// Reported as blocked by the caller.
+			resp.StatusCode = http.StatusOK
+
+			return scrapemate.Response{}, true
+		}
+
+		logger.Info("menu: typing the search failed, opening the results URL", "error", err)
+	}
+
+	before := page.URL()
+
+	pageResponse, err := page.Goto(j.GetFullURL(), scrapemate.WaitUntilDOMContentLoaded)
+
+	switch {
+	case err == nil:
+		resp.StatusCode = pageResponse.StatusCode
+		resp.Headers = pageResponse.Headers
+	case isSearchNavigation(before, page.URL(), j.URLParams["q"]):
+		// The adapter reads the navigation response body after loading, which
+		// fails when Google Search replaces that response right away. The page
+		// itself is loaded and is read below with page.Content().
+		resp.StatusCode = http.StatusOK
+	default:
+		resp.Error = err
+
+		return *resp, false
+	}
+
+	return scrapemate.Response{}, true
+}
+
+// typeSearch searches query like a visitor: from the Google home page (or the
+// current Google page), it clicks the search box with the mouse, replaces its
+// text by typing the query key by key and presses Enter, then waits for the
+// results page.
+func typeSearch(ctx context.Context, smPage scrapemate.BrowserPage, human *humanActor, query, langCode string) error {
+	const (
+		searchBoxQuery  = `textarea[name=q], input[name=q]`
+		searchBoxWaitMs = 5000
+	)
+
+	page := human.page
+
+	if !onGoogleSearchUI(page.URL()) {
+		home := "https://www.google.com/"
+		if langCode != "" {
+			home += "?hl=" + url.QueryEscape(langCode)
+		}
+
+		if _, err := page.Goto(home, playwright.PageGotoOptions{
+			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+		}); err != nil && !isGoogleURL(page.URL()) {
+			return fmt.Errorf("open google home: %w", err)
+		}
+
+		if isSearchBlocked(page.URL(), "") {
+			return errMenuSearchBlocked
+		}
+
+		clickRejectCookiesIfRequired(smPage)
+	}
+
+	box := page.Locator(searchBoxQuery).First()
+
+	if err := box.WaitFor(playwright.LocatorWaitForOptions{Timeout: playwright.Float(searchBoxWaitMs)}); err != nil {
+		return fmt.Errorf("find search box: %w", err)
+	}
+
+	if err := human.click(ctx, box); err != nil {
+		return fmt.Errorf("focus search box: %w", err)
+	}
+
+	// Select the previous query, if any, so typing replaces it.
+	if err := page.Keyboard().Press("ControlOrMeta+a"); err != nil {
+		return fmt.Errorf("select search box text: %w", err)
+	}
+
+	if err := human.typeText(ctx, query); err != nil {
+		return fmt.Errorf("type query: %w", err)
+	}
+
+	if err := human.press(ctx, "Enter"); err != nil {
+		return fmt.Errorf("submit query: %w", err)
+	}
+
+	deadline := time.Now().Add(searchResultsTimeout)
+
+	for time.Now().Before(deadline) {
+		current := page.URL()
+		if isSearchBlocked(current, "") {
+			return errMenuSearchBlocked
+		}
+
+		if u, err := url.Parse(current); err == nil && u.Path == "/search" && u.Query().Get("q") != "" {
+			return nil
+		}
+
+		if !sleepCtx(ctx, menuPollInterval) {
+			return ctx.Err()
+		}
+	}
+
+	return errors.New("search results did not open")
+}
+
+// onGoogleSearchUI reports whether the page is a Google home or results page,
+// which both have the search box.
+func onGoogleSearchUI(rawURL string) bool {
+	if !isGoogleURL(rawURL) {
+		return false
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+
+	return u.Path == "/" || u.Path == "" || u.Path == "/search" || u.Path == "/webhp"
+}
+
+// sleepCtx sleeps for d and reports false when ctx ended first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// expandFullMenu clicks the "See full menu" button, when present, and waits
+// for the full menu panel to render its items.
+func expandFullMenu(ctx context.Context, page scrapemate.BrowserPage, human *humanActor) bool {
+	if !clickAsyncButton(ctx, page, human, isFullMenuButtonLabel) {
+		return false
+	}
+
+	waitForEval(ctx, page, fullMenuReadyJS, menuPanelTimeout)
+
+	return true
+}
+
+// clickAsyncButton clicks the first knowledge-panel async button whose text
+// matches: with the simulated mouse when human is set (trusted events),
+// otherwise, or if that fails, from JavaScript.
+func clickAsyncButton(ctx context.Context, page scrapemate.BrowserPage, human *humanActor, match func(string) bool) bool {
 	textsI, err := page.Eval(menuButtonsJS)
 	if err != nil {
 		return false
@@ -389,8 +635,17 @@ func clickMenuButton(page scrapemate.BrowserPage) bool {
 
 	for i, textI := range texts {
 		text, _ := textI.(string)
-		if !isMenuButtonLabel(text) {
+		if !match(text) {
 			continue
+		}
+
+		if human != nil {
+			err := human.click(ctx, human.page.Locator(asyncButtonSelector).Nth(i))
+			if err == nil {
+				return true
+			}
+
+			scrapemate.GetLoggerFromContext(ctx).Info("menu: mouse click failed, clicking from javascript", "button", text, "error", err)
 		}
 
 		res, err := page.Eval(menuButtonClickJS, i)
@@ -428,16 +683,18 @@ func waitForEval(ctx context.Context, page scrapemate.BrowserPage, js string, ti
 
 // menuPhotosSource clicks the first menu photo and returns the non-Google page
 // it navigates to, or "" when nothing happens in time.
-func menuPhotosSource(ctx context.Context, page scrapemate.BrowserPage) string {
+func menuPhotosSource(ctx context.Context, page scrapemate.BrowserPage, human *humanActor) string {
 	before := page.URL()
 
-	res, err := page.Eval(menuPhotoClickJS)
-	if err != nil {
-		return ""
-	}
+	if human == nil || human.click(ctx, human.page.Locator(menuPhotoSelector).First()) != nil {
+		res, err := page.Eval(menuPhotoClickJS)
+		if err != nil {
+			return ""
+		}
 
-	if clicked, _ := res.(bool); !clicked {
-		return ""
+		if clicked, _ := res.(bool); !clicked {
+			return ""
+		}
 	}
 
 	deadline := time.Now().Add(menuPhotoSourceTimeout)
@@ -595,10 +852,16 @@ func isGoogleURL(rawURL string) bool {
 }
 
 // dumpMenuDebug writes the Google Search page holding the menu panel to
-// /out/menu-<jobID>.html, so selectors can be fixed quickly when Google
-// changes the panel. Callers enable it with GMAPS_DEBUG_DUMP_RAW=1.
+// <dir>/menu-<jobID>.html, so selectors can be fixed quickly when Google
+// changes the panel. Callers enable it with GMAPS_DEBUG_DUMP_RAW=1; dir is
+// GMAPS_DEBUG_DIR, or /out (the Docker volume) when unset.
 func dumpMenuDebug(logger logging.Logger, jobID string, body []byte) {
-	path := fmt.Sprintf("/out/menu-%s.html", jobID)
+	dir := os.Getenv("GMAPS_DEBUG_DIR")
+	if dir == "" {
+		dir = "/out"
+	}
+
+	path := filepath.Join(dir, "menu-"+jobID+".html")
 	if err := os.WriteFile(path, body, 0o644); err != nil { //nolint:gosec // debug dump meant to be readable on the host
 		logger.Warn("menu: failed to write debug dump", "path", path, "error", err)
 	}

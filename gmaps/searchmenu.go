@@ -3,6 +3,7 @@ package gmaps
 import (
 	"strings"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/PuerkitoBio/goquery"
 )
@@ -35,11 +36,27 @@ func buildMenuSearchQuery(entry *Entry) string {
 	return strings.TrimSpace(entry.Title + " " + entry.Address)
 }
 
+// fullMenuButtonLabels are the texts of the button below the menu highlights
+// that loads the full menu, compared case-insensitively after trimming.
+var fullMenuButtonLabels = []string{
+	"see full menu", "view full menu", "full menu",
+	"xem toàn bộ thực đơn", "xem thực đơn đầy đủ", "xem toàn bộ menu", "xem menu đầy đủ", "xem đầy đủ thực đơn",
+}
+
 // isMenuButtonLabel reports whether text is one of menuButtonLabels.
 func isMenuButtonLabel(text string) bool {
+	return matchesLabel(text, menuButtonLabels)
+}
+
+// isFullMenuButtonLabel reports whether text is one of fullMenuButtonLabels.
+func isFullMenuButtonLabel(text string) bool {
+	return matchesLabel(text, fullMenuButtonLabels)
+}
+
+func matchesLabel(text string, labels []string) bool {
 	text = cleanMenuText(text)
 
-	for _, label := range menuButtonLabels {
+	for _, label := range labels {
 		if strings.EqualFold(text, label) {
 			return true
 		}
@@ -105,10 +122,14 @@ func parseSearchMenu(doc *goquery.Document) SearchMenu {
 	}
 }
 
-// parseMenuSections returns one MenuSection per menu tab. Each tab is a
-// role=group labelled by its heading and holding data-menu-item-id items.
+// parseMenuSections returns the full menu: one MenuSection per menu tab. Each
+// tab is a role=group labelled by its heading and holding data-menu-item-id
+// items. Google renders it in the "Thực đơn" / "Menu" panel that the "See
+// full menu" button opens; the highlights above it are popular dishes.
 func parseMenuSections(doc *goquery.Document) []MenuSection {
 	var sections []MenuSection
+
+	seen := map[string]bool{}
 
 	doc.Find("[role=group][aria-labelledby]").Each(func(_ int, group *goquery.Selection) {
 		items := group.Find("[data-menu-item-id]")
@@ -122,6 +143,14 @@ func parseMenuSections(doc *goquery.Document) []MenuSection {
 		}
 
 		items.Each(func(_ int, item *goquery.Selection) {
+			// The panel can be rendered twice (e.g. once per opened view).
+			key := section.Name + "|" + item.AttrOr("data-menu-item-id", "")
+			if seen[key] {
+				return
+			}
+
+			seen[key] = true
+
 			if menuItem, ok := parseMenuItem(item); ok {
 				section.Items = append(section.Items, menuItem)
 			}
@@ -138,9 +167,14 @@ func parseMenuSections(doc *goquery.Document) []MenuSection {
 }
 
 // parseMenuItem reads an item laid out as
-// <item><content><row><name/><price/></row><description/></content></item>.
+// <item>[<photo/>]<content><row><name/><price/></row>[<description/>][<tags/>]</content></item>.
+// The content is the first child holding text, since the photo comes first
+// when there is one. Blocks with an icon are dietary tags ("Đồ ăn chay").
 func parseMenuItem(item *goquery.Selection) (MenuItem, bool) {
-	content := item.Children().First()
+	content := item.Children().FilterFunction(func(_ int, s *goquery.Selection) bool {
+		return cleanMenuText(s.Text()) != ""
+	}).First()
+
 	row := content.Children().First()
 
 	name := cleanMenuText(row.Children().First().Text())
@@ -148,45 +182,190 @@ func parseMenuItem(item *goquery.Selection) (MenuItem, bool) {
 		return MenuItem{}, false
 	}
 
-	return MenuItem{
-		Name:        name,
-		Price:       cleanMenuText(row.Children().Eq(1).Text()),
-		Description: cleanMenuText(content.Children().Eq(1).Text()),
-	}, true
+	menuItem := MenuItem{
+		Name:  name,
+		Price: cleanMenuText(row.Children().Eq(1).Text()),
+	}
+
+	// The dish photo sits outside the content; tag icons sit inside it.
+	item.Children().NotSelection(content).Each(func(_ int, s *goquery.Selection) {
+		if menuItem.Image != "" {
+			return
+		}
+
+		img := s.Filter("img").AddSelection(s.Find("img")).First()
+		menuItem.Image = imageURL(img)
+	})
+
+	var description []string
+
+	content.Children().Slice(1, goquery.ToEnd).Each(func(_ int, block *goquery.Selection) {
+		text := cleanMenuText(block.Text())
+		if text == "" {
+			return
+		}
+
+		if block.Find("img").Length() == 0 {
+			description = append(description, text)
+
+			return
+		}
+
+		block.Find("span").Each(func(_ int, s *goquery.Selection) {
+			if tag := cleanMenuText(s.Text()); tag != "" && s.Children().Length() == 0 {
+				menuItem.Tags = append(menuItem.Tags, tag)
+			}
+		})
+	})
+
+	menuItem.Description = strings.Join(description, " ")
+
+	return menuItem, true
 }
 
-// parsePopularDishes reads the "popular dishes" carousel, whose entries carry
-// the dish entity id in data-cid.
+// offeringCardSelector matches one dish card of the "menu highlights"
+// carousels ("Các món nổi bật").
+const offeringCardSelector = "[data-offering-set-index] [data-cid]"
+
+// parsePopularDishes reads the popular dishes: the "menu highlights" dish
+// cards (with prices) and the legacy [role=listitem][data-cid] carousel.
+// The same dish shown in several carousels is merged, keeping every field
+// one of them has.
 func parsePopularDishes(doc *goquery.Document) []PopularDish {
 	var dishes []PopularDish
 
-	seen := map[string]bool{}
+	index := map[string]int{}
 
-	doc.Find("[role=listitem][data-cid]").Each(func(_ int, s *goquery.Selection) {
-		wrap := s.Children().First()
-
-		dish := PopularDish{
-			Name:     cleanMenuText(wrap.Children().Eq(1).Text()),
-			Label:    cleanMenuText(wrap.Children().Eq(2).Text()),
-			Image:    imageURL(s.Find("img").First()),
-			EntityID: s.AttrOr("data-cid", ""),
-		}
-
+	add := func(dish PopularDish) {
 		if dish.Name == "" {
 			return
 		}
 
 		key := dish.EntityID + "|" + dish.Name
-		if seen[key] {
+
+		pos, ok := index[key]
+		if !ok {
+			index[key] = len(dishes)
+			dishes = append(dishes, dish)
+
 			return
 		}
 
-		seen[key] = true
+		existing := &dishes[pos]
+		if existing.Label == "" {
+			existing.Label = dish.Label
+		}
 
-		dishes = append(dishes, dish)
+		if existing.Price == "" {
+			existing.Price = dish.Price
+		}
+
+		if existing.Image == "" {
+			existing.Image = dish.Image
+		}
+	}
+
+	doc.Find(offeringCardSelector).Each(func(_ int, card *goquery.Selection) {
+		add(parseOfferingDish(card))
+	})
+
+	doc.Find("[role=listitem][data-cid]").Each(func(_ int, s *goquery.Selection) {
+		wrap := s.Children().First()
+
+		add(PopularDish{
+			Name:     cleanMenuText(wrap.Children().Eq(1).Text()),
+			Label:    cleanMenuText(wrap.Children().Eq(2).Text()),
+			Image:    imageURL(s.Find("img").First()),
+			EntityID: s.AttrOr("data-cid", ""),
+		})
 	})
 
 	return dishes
+}
+
+// parseOfferingDish reads a highlights card: the name is the role=heading
+// (or the first text),
+// the price the leaf text that looks like one ("₫180,000", "45.000đ"), and
+// other leaf texts but the photo count ("8 photos") form the label
+// ("Được ưa chuộng").
+func parseOfferingDish(card *goquery.Selection) PopularDish {
+	dish := PopularDish{
+		Name:     cleanMenuText(card.Find("[role=heading]").First().Text()),
+		Image:    imageURL(card.Find("img").First()),
+		EntityID: card.AttrOr("data-cid", ""),
+	}
+
+	var label []string
+
+	card.Find("span, div").Each(func(_ int, s *goquery.Selection) {
+		if s.Children().Length() > 0 || s.Closest("[role=heading]").Length() > 0 {
+			return
+		}
+
+		text := cleanMenuText(s.Text())
+
+		switch {
+		case text == "":
+		case dish.Price == "" && looksLikePrice(text):
+			dish.Price = text
+		case !looksLikePhotoCount(text) && !looksLikePrice(text):
+			label = append(label, text)
+		}
+	})
+
+	// Cards of the "Thực đơn" panel have no heading: the name is the first text.
+	if dish.Name == "" && len(label) > 0 {
+		dish.Name, label = label[0], label[1:]
+	}
+
+	dish.Label = strings.Join(label, " ")
+
+	return dish
+}
+
+// looksLikePrice reports whether text holds a digit and either a currency
+// symbol (₫, $, €, ₩, ¥…) or ends with a dong suffix ("45.000đ", "45k").
+func looksLikePrice(text string) bool {
+	if !strings.ContainsFunc(text, unicode.IsDigit) {
+		return false
+	}
+
+	if strings.ContainsFunc(text, func(r rune) bool { return unicode.Is(unicode.Sc, r) }) {
+		return true
+	}
+
+	lower := strings.ToLower(text)
+
+	for _, suffix := range []string{"vnđ", "vnd", "đ", "k"} {
+		rest, ok := strings.CutSuffix(lower, suffix)
+		if !ok {
+			continue
+		}
+
+		rest = strings.TrimSpace(rest)
+		if rest != "" && unicode.IsDigit(rune(rest[len(rest)-1])) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// looksLikePhotoCount reports whether text is a photo count such as
+// "8 photos", "1 photo" or "8 ảnh": a number followed by one word.
+func looksLikePhotoCount(text string) bool {
+	num, word, ok := strings.Cut(text, " ")
+	if !ok || num == "" || word == "" || strings.Contains(word, " ") {
+		return false
+	}
+
+	for _, r := range num {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // parseMenuPhotos reads the menu photo carousel. Its slides are anchors, which

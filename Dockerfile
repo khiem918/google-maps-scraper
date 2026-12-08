@@ -20,6 +20,9 @@ RUN apt-get update \
 FROM golang:${GO_VERSION}-trixie AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
+# go.mod replaces github.com/gosom/scrapemate with this fork, which
+# go mod download needs before the rest of the sources are copied.
+COPY third_party/ ./third_party/
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -ldflags="-w -s" -o /usr/bin/google-maps-scraper \
